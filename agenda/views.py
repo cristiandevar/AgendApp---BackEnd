@@ -10,11 +10,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from . import calculos, liquidaciones
+from . import calculos, liquidaciones, sincronizacion
 from .models import Feriado, HorarioAsignado, Liquidacion, Notificacion, Pago, Parametro, Producto, TarifaHora, Usuario
 from .permisos import EncargadoEditaTodosLeen, EsEncargado
 from .serializers import (
     FeriadoSerializer,
+    FichajeSyncSerializer,
     HorarioAsignadoSerializer,
     LiquidacionSerializer,
     LiquidarSerializer,
@@ -24,6 +25,8 @@ from .serializers import (
     PagoSerializer,
     ParametroSerializer,
     ProductoSerializer,
+    RetiroSyncSerializer,
+    SubidaSerializer,
     TarifaHoraSerializer,
     UsuarioSerializer,
 )
@@ -344,3 +347,59 @@ class PagoViewSet(SoloEncargadoEscribeMixin, DatosDelEmpleadoMixin, FiltroFechas
         except DjangoValidationError as e:
             return _error_negocio(e)
         return Response(self.get_serializer(pago).data)
+
+
+# ---------- Sincronización con el celular (Fase 4) ----------
+
+class SyncSubirView(APIView):
+    """
+    POST /api/sync/subir/  {enviado_en, operaciones: [{id_operacion, tipo, momento, datos}]}
+    -> {servidor_en, desfase_reloj_segundos, resultados: [{id_operacion, estado, motivo}]}
+    Cada operación se acepta o se rechaza por separado; reenviar una ya procesada devuelve
+    el mismo resultado sin aplicarla de nuevo.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        entrada = SubidaSerializer(data=request.data)
+        entrada.is_valid(raise_exception=True)
+        datos = entrada.validated_data
+        respuesta = sincronizacion.subir(request.user, enviado_en=datos["enviado_en"], operaciones=datos["operaciones"])
+        return Response(respuesta)
+
+
+class SyncBajarView(APIView):
+    """
+    GET /api/sync/bajar/[?desde=<marca>]
+    -> catálogo completo + fichajes, retiros, pagos y liquidaciones propios que cambiaron
+    desde la marca (sin marca: todos). Guardar la `marca` de la respuesta para la próxima.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from django.utils.dateparse import parse_datetime
+
+        desde = request.query_params.get("desde")
+        if desde:
+            desde_dt = parse_datetime(desde.replace(" ", "+"))
+            if desde_dt is None:
+                raise ValidationError({"detalle": f"Marca inválida en 'desde': {desde}."})
+            desde = desde_dt
+        for clave, valor in Parametro.DEFAULTS.items():
+            Parametro.objects.get_or_create(clave=clave, defaults={"valor": valor})
+        d = sincronizacion.bajar(request.user, desde=desde or None)
+        return Response({
+            "marca": d["marca"],
+            "completo": d["completo"],
+            "productos": ProductoSerializer(d["productos"], many=True).data,
+            "parametros": ParametroSerializer(d["parametros"], many=True).data,
+            "feriados": FeriadoSerializer(d["feriados"], many=True).data,
+            "tarifas": TarifaHoraSerializer(d["tarifas"], many=True).data,
+            "horarios": HorarioAsignadoSerializer(d["horarios"], many=True).data,
+            "fichajes": FichajeSyncSerializer(d["fichajes"], many=True).data,
+            "retiros": RetiroSyncSerializer(d["retiros"], many=True).data,
+            "pagos": PagoSerializer(d["pagos"], many=True).data,
+            "liquidaciones": LiquidacionSerializer(d["liquidaciones"], many=True).data,
+        })

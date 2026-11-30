@@ -76,6 +76,19 @@ def dentro_del_plazo(registro, ahora=None):
     return not registro.anulado and ahora - registro.registrado_en <= timedelta(minutes=plazo)
 
 
+def validar_ultimo_fichaje_vigente(fichaje):
+    """
+    El empleado solo puede anular su último fichaje vigente del día: anular uno del medio
+    rompería la secuencia entrada/salida. (La app aplica la misma regla.)
+    """
+    ultimo = (
+        Fichaje.objects.filter(empleado_id=fichaje.empleado_id, fecha=fichaje.fecha, anulado=False)
+        .order_by("-hora").first()
+    )
+    if ultimo and ultimo.pk != fichaje.pk:
+        raise ValidationError("Solo se puede anular el último fichaje del día.")
+
+
 def validar_maximo_diario(empleado, fecha, producto, cantidad, excluir_id=None):
     """Controla que el empleado no supere la cantidad máxima diaria del producto."""
     if not producto.max_diario:

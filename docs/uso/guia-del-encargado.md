@@ -103,6 +103,7 @@ multiplicador, así un cambio futuro no altera lo ya pagado. Los feriados pasado
 | Tolerancia de entrada/salida | 15 min | Margen para fichar sin motivo |
 | Plazo del empleado | 10 min | Tiempo que tiene el empleado para anular un fichaje o cambiar un retiro |
 | Multiplicador por defecto para feriados | 2 | Cuánto vale la hora en un feriado nuevo |
+| Desfase del reloj del celular | 5 min | Si el reloj de un celular difiere más que esto, la hora se corrige con la del servidor y te llega un aviso |
 
 ---
 
@@ -214,12 +215,24 @@ sola en la siguiente.
 ## 11. Notificaciones y auditoría
 
 **Notificaciones**: cada vez que un empleado ficha, retira, anula o modifica algo, te llega un aviso.
-Los fichajes **fuera de horario** llegan destacados, con el motivo que escribió el empleado.
 
 ![Notificaciones](img/16-notificaciones.png)
+
+Llegan **destacados**:
+
+- los fichajes **fuera de horario**, con el motivo que escribió el empleado (o "sin motivo", si lo cargó sin conexión antes de que cambiaras su horario);
+- el aviso de **reloj desajustado**, cuando el celular de un empleado tiene la hora corrida más de 5 minutos. Sus fichajes y retiros se guardan con la hora corregida, pero conviene que le ajuste la hora al teléfono.
+
+![Aviso de reloj desajustado](img/21-aviso-reloj.png)
 
 **Auditoría de fichajes / de retiros**: el registro de todas las correcciones, con quién las hizo, cuándo,
 el motivo y los datos antes y después. Es de solo lectura.
 
-> Los avisos de lo que registran los empleados en el celular empiezan a llegar cuando la app sincronice
-> con el servidor (Fase 4).
+**Operaciones sincronizadas**: el registro de lo que envió cada celular, si se aceptó o se rechazó (y
+por qué), cuándo lo hizo el empleado y el desfase del reloj. Sirve para responder "yo lo cargué y no
+aparece": si el servidor lo rechazó, el motivo está ahí, y el empleado también lo ve en su libreta.
+
+![Operaciones sincronizadas](img/20-operaciones-sincronizadas.png)
+
+> Los celulares envían lo registrado apenas tienen conexión. Si un empleado trabajó sin señal, sus
+> movimientos (y los avisos) llegan cuando el teléfono se conecta, con la hora real en que los hizo.

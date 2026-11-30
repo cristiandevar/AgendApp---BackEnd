@@ -41,12 +41,13 @@ agenda/                    Única app del sistema (el label "agenda" se mantiene
 ├── calculos.py            Cuentas: tramos, horas, ganado, saldo, estado de pago, hoja del día
 ├── servicios.py           Operaciones del empleado con auditoría y notificación (registrar/anular/modificar)
 ├── liquidaciones.py       Liquidaciones por período, adelantos, anulaciones y diferencias
+├── sincronizacion.py      Subida y bajada de datos con el celular (desfase de reloj, idempotencia)
 ├── serializers.py         Entrada/salida JSON de la API
 ├── views.py · urls.py     Endpoints REST
 ├── permisos.py            EsEncargado, EncargadoEditaTodosLeen
 ├── admin.py               Pantallas del encargado (formularios con motivo y auditoría)
-├── tests.py               84 tests (cálculos, reglas, API, servicios, liquidaciones, hoja del día, backoffice)
-├── migrations/            0001…0005
+├── tests.py               102 tests (cálculos, reglas, API, servicios, liquidaciones, hoja del día, backoffice, sincronización)
+├── migrations/            0001…0006
 └── management/commands/
     └── seed_agenda.py     Datos iniciales y de ejemplo (idempotente)
 ```
@@ -60,12 +61,13 @@ agenda/                    Única app del sistema (el label "agenda" se mantiene
 | `calculos.py` | Cuentas puras sobre los datos (no guardan nada) | `armar_tramos`, `calcular_ganado`, `saldo_hasta`, `estado_pago_por_dia`, `resumen_dia` |
 | `servicios.py` | Operaciones con transacción: validan, guardan, auditan y notifican | `registrar_fichaje`, `anular_fichaje_empleado`, `registrar_retiro`, `modificar_retiro_empleado`, `anular_retiro_empleado` |
 | `liquidaciones.py` | Todo el ciclo de pago | `previsualizar`, `liquidar`, `anular`, `registrar_adelanto`, `anular_pago`, `diferencia` |
+| `sincronizacion.py` | Recibe las operaciones del celular y arma lo que tiene que bajar | `subir` (aplica cada operación con `servicios.py`, mide el desfase del reloj), `bajar` |
 | `admin.py` | Formularios del encargado | Pide "Motivo de la corrección", bloquea días liquidados, escribe la auditoría |
 | `views.py` | Endpoints REST | Traducen `ValidationError` a `{"detalle": ...}` |
 
-> **Nota:** las operaciones de `servicios.py` ya están implementadas y probadas, pero todavía no tienen
-> endpoint: la app las va a usar cuando se sincronice con el servidor (**Fase 4**). Hoy los fichajes y
-> retiros del celular quedan guardados en el teléfono.
+Las operaciones del empleado llegan siempre por la **sincronización** (`POST /api/sync/subir/`), que
+las aplica una por una con `servicios.py`: así un fichaje cargado sin conexión pasa por las mismas
+validaciones, auditoría y avisos que uno hecho en línea. Ver [API REST](api.md#sincronización).
 
 ## Recorrido de un pedido
 

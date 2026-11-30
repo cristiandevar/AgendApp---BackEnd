@@ -50,6 +50,8 @@ Están en `agenda/tests.py`, agrupados por tema:
 | `HojaDelDiaTests` | `resumen-dia` |
 | `CodigoBarraTests` | Código de barras de productos |
 | `AdminBackofficeTests` | **Gestión desde el backoffice**, como la hace el encargado: todas las pantallas abren; altas, correcciones, anulaciones y rechazos de fichajes, retiros, adelantos, liquidaciones, tarifas, feriados, horarios, productos, parámetros y empleados responden con un mensaje, nunca con un error 500 |
+| `SincronizacionTests` | Subida y bajada: idempotencia, rechazos, plazo con la hora del celular, reloj desajustado, días liquidados |
+| `AdminSincronizacionTests` | Lo sincronizado visto desde el backoffice: operaciones y su motivo, aviso de reloj, corrección de un fichaje sincronizado, parámetro de desfase |
 
 Todas heredan de `Base`, que arma empleado, encargado, parámetros y horario. **Toda regla nueva lleva su
 test**, y un bug corregido lleva el test que lo reproduce.
