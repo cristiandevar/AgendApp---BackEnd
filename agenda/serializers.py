@@ -2,7 +2,10 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from .models import Feriado, HorarioAsignado, Liquidacion, Notificacion, Pago, Parametro, Producto, TarifaHora, Usuario
+from .models import (
+    Feriado, Fichaje, HorarioAsignado, Liquidacion, Notificacion, OperacionSync, Pago, Parametro, Producto, Retiro,
+    TarifaHora, Usuario,
+)
 
 
 class UsuarioSerializer(serializers.ModelSerializer):
@@ -203,3 +206,50 @@ class LiquidarSerializer(serializers.Serializer):
 
 class MotivoSerializer(serializers.Serializer):
     motivo = serializers.CharField()
+
+
+# ---------- Sincronización (Fase 4) ----------
+
+MAX_OPERACIONES_POR_SUBIDA = 500
+
+
+class OperacionSubidaSerializer(serializers.Serializer):
+    id_operacion = serializers.UUIDField()
+    tipo = serializers.ChoiceField(choices=OperacionSync.Tipo.choices)
+    momento = serializers.DateTimeField(help_text="Cuándo lo hizo el empleado, según el reloj del celular.")
+    datos = serializers.DictField(required=False, default=dict)
+
+
+class SubidaSerializer(serializers.Serializer):
+    enviado_en = serializers.DateTimeField(help_text="Hora del celular al enviar (para medir el desfase del reloj).")
+    operaciones = OperacionSubidaSerializer(many=True)
+
+    def validate_operaciones(self, valor):
+        if len(valor) > MAX_OPERACIONES_POR_SUBIDA:
+            raise serializers.ValidationError(f"Se pueden subir hasta {MAX_OPERACIONES_POR_SUBIDA} operaciones por vez.")
+        return valor
+
+
+class FichajeSyncSerializer(serializers.ModelSerializer):
+    hora = serializers.TimeField(format="%H:%M:%S")
+
+    class Meta:
+        model = Fichaje
+        fields = (
+            "id", "fecha", "hora", "tipo", "motivo", "fuera_de_tolerancia", "anulado", "anulado_en", "origen",
+            "corregido", "registrado_en", "actualizado",
+        )
+        read_only_fields = fields
+
+
+class RetiroSyncSerializer(serializers.ModelSerializer):
+    hora = serializers.TimeField(format="%H:%M:%S")
+    producto_nombre = serializers.CharField(source="producto.nombre", read_only=True)
+
+    class Meta:
+        model = Retiro
+        fields = (
+            "id", "fecha", "hora", "producto", "producto_nombre", "cantidad", "precio_costo", "anulado", "anulado_en",
+            "origen", "corregido", "registrado_en", "actualizado",
+        )
+        read_only_fields = fields

@@ -14,7 +14,7 @@ Cada regla indica **dónde está implementada**. Las marcadas con 📱 también 
 | Se pagan las **horas reales**, no las del horario. | `calculos` |
 | No hay horarios que crucen la medianoche. | `HorarioAsignado.clean` |
 | El empleado no modifica fichajes: **solo puede anularlos**, dentro del plazo (parámetro, 10 min). 📱 | `servicios.anular_fichaje_empleado` |
-| Solo se puede anular el **último fichaje vigente del día**. 📱 *(en el servidor, Fase 4)* | `Reglas.impedimentoParaAnular` (app) |
+| Solo se puede anular el **último fichaje vigente del día**. 📱 | `reglas.validar_ultimo_fichaje_vigente` |
 | La hora del celular para un fichaje nuevo tiene que ser **posterior al último fichaje vigente** del día (el servidor rechaza dos marcas a la misma hora). 📱 | `Reglas.controlarFichaje` (app) |
 | Los fichajes olvidados los carga el **encargado**, con motivo y auditoría. | `admin.FichajeAdmin` |
 
@@ -75,10 +75,23 @@ saldo resultante = total a pagar − monto pagado
 | Lo que llega **tarde por sincronización** a un día ya liquidado se acepta igual (ya ocurrió) y aparece como **diferencia** en el saldo anterior de la liquidación siguiente. | `liquidaciones.diferencia` |
 | El **estado de pago** de cada día (pagado, parcial, pendiente o sin monto) no se guarda: se calcula aplicando todo lo pagado a los días más viejos primero (FIFO). | `calculos.estado_pago_por_dia` |
 
+## Sincronización
+
+| Regla | Dónde |
+|---|---|
+| El **servidor es la fuente de la verdad**: lo que baja reemplaza a lo que tiene el celular. | `sincronizacion.bajar` |
+| Las operaciones del celular se aplican **en orden** y **una por una**: una rechazada no frena a las demás. El empleado ve la rechazada en su hoja, con el motivo. | `sincronizacion.subir` |
+| **Idempotencia**: reenviar una operación (mismo `id_operacion`) devuelve el mismo resultado sin aplicarla de nuevo. | `OperacionSync` |
+| **Vale la hora del celular**: el plazo para anular o modificar se cuenta con el momento en que el empleado actuó, corregido por el desfase del reloj medido en ese envío, aunque llegue horas después. | `sincronizacion.subir` |
+| **Reloj desajustado** (más de `desfase_reloj_minutos`, 5 por defecto): se acepta igual, se corrigen la fecha y la hora de la hoja y el encargado recibe un aviso destacado (uno por hora como máximo). | `sincronizacion._avisar_reloj` |
+| Un fichaje sincronizado que el servidor ve **fuera de tolerancia sin motivo** se acepta (ya ocurrió) y el aviso lo destaca como "sin motivo". | `servicios.registrar_fichaje(desde_sincronizacion=True)` |
+| Lo que llega para un **día liquidado** se acepta y queda como diferencia. | `liquidaciones.diferencia` |
+
 ## Notificaciones y auditoría
 
 - Cada fichaje, retiro, anulación o modificación del empleado **notifica al encargado**. Un fichaje fuera
-  de horario llega *destacado* e incluye el motivo. (`servicios._notificar`)
+  de horario llega *destacado* e incluye el motivo. Un reloj de celular desajustado también se avisa,
+  destacado. (`servicios._notificar`)
 - Toda corrección del encargado pide **motivo** y queda en `AuditoriaFichaje` / `AuditoriaRetiro` con los
   datos anteriores y nuevos. Lo que carga o corrige el encargado queda con `corregido = True` y la app lo
   muestra con un lápiz.

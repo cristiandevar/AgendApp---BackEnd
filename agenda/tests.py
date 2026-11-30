@@ -7,7 +7,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from . import calculos, liquidaciones, reglas, servicios
-from .models import AuditoriaFichaje, AuditoriaRetiro, Liquidacion, Notificacion, Feriado, Fichaje, HorarioAsignado, Pago, Parametro, Producto, Retiro, TarifaHora, Usuario
+from .models import AuditoriaFichaje, AuditoriaRetiro, Liquidacion, Notificacion, OperacionSync, Feriado, Fichaje, HorarioAsignado, Pago, Parametro, Producto, Retiro, TarifaHora, Usuario
 
 TZ = timezone.get_current_timezone()
 DIA1 = date(2026, 10, 5)  # lunes
@@ -203,7 +203,7 @@ class ApiTests(Base):
     def test_parametros(self):
         ana, _ = self.cliente("ana")
         jefe, _ = self.cliente("jefe")
-        self.assertEqual(len(ana.get("/api/parametros/").json()), 3)
+        self.assertEqual(len(ana.get("/api/parametros/").json()), 4)
         self.assertEqual(ana.patch("/api/parametros/tolerancia_minutos/", {"valor": "20"}, format="json").status_code, 403)
         r = jefe.patch("/api/parametros/tolerancia_minutos/", {"valor": "20"}, format="json")
         self.assertEqual(r.status_code, 200)
@@ -984,3 +984,291 @@ class AdminBackofficeTests(Base):
         self.assertEqual(r.status_code, 302, self.errores(r))
         f = Fichaje.objects.get(fecha=self.hoy)
         self.assertEqual((f.motivo, f.fuera_de_tolerancia, f.origen), ("Agregado desde BackOffice", True, "ENCARGADO"))
+class SincronizacionTests(Base):
+    """Fase 4: el celular sube lo que hizo (con o sin conexión) y baja lo que cambió."""
+
+    def setUp(self):
+        super().setUp()
+        HorarioAsignado.objects.create(empleado=self.ana, fecha=DIA1, hora_inicio=time(8, 0), hora_fin=time(12, 0))
+        self.t0 = datetime.combine(DIA1, time(8, 0, 30), tzinfo=TZ)
+
+    def op(self, tipo, datos, momento, id_operacion=None):
+        import uuid
+
+        return {"id_operacion": id_operacion or uuid.uuid4(), "tipo": tipo, "momento": momento, "datos": datos}
+
+    def alta_fichaje(self, id_, hh, mm, tipo="ENTRADA", motivo="", momento=None):
+        return self.op("FICHAJE_ALTA", {"id": str(id_), "fecha": str(DIA1), "hora": f"{hh:02d}:{mm:02d}:00",
+                                        "tipo": tipo, "motivo": motivo}, momento or self.t0)
+
+    def subir(self, ops, enviado_en=None, ahora=None):
+        from . import sincronizacion
+
+        ahora = ahora or self.t0
+        return sincronizacion.subir(self.ana, enviado_en=enviado_en or ahora, operaciones=ops, ahora=ahora)
+
+    def test_alta_aceptada_con_su_id_y_aviso(self):
+        import uuid
+
+        id_ = uuid.uuid4()
+        r = self.subir([self.alta_fichaje(id_, 8, 0)])
+        self.assertEqual(r["resultados"][0]["estado"], "ACEPTADA")
+        f = Fichaje.objects.get(pk=id_)
+        self.assertEqual((f.hora, f.registrado_en, f.desfase_reloj_segundos), (time(8, 0), self.t0, 0))
+        self.assertTrue(Notificacion.objects.filter(tipo="ENTRADA", referencia_id=id_).exists())
+
+    def test_reenviar_no_duplica(self):
+        import uuid
+
+        ops = [self.alta_fichaje(uuid.uuid4(), 8, 0)]
+        r1 = self.subir(ops)
+        r2 = self.subir(ops)
+        self.assertEqual(r1["resultados"], r2["resultados"])
+        self.assertEqual(Fichaje.objects.count(), 1)
+        self.assertEqual(Notificacion.objects.filter(tipo="ENTRADA").count(), 1)
+
+    def test_un_rechazo_no_frena_al_resto(self):
+        import uuid
+
+        ops = [
+            self.op("RETIRO_ALTA", {"id": str(uuid.uuid4()), "fecha": str(DIA1), "hora": "10:00", "producto": str(self.cafe.pk),
+                                    "cantidad": 3}, self.t0),  # máximo 2
+            self.op("RETIRO_ALTA", {"id": str(uuid.uuid4()), "fecha": str(DIA1), "hora": "10:01", "producto": str(self.cafe.pk),
+                                    "cantidad": 2}, self.t0),
+        ]
+        r = self.subir(ops)
+        self.assertEqual([x["estado"] for x in r["resultados"]], ["RECHAZADA", "ACEPTADA"])
+        self.assertIn("Supera el máximo diario de Café", r["resultados"][0]["motivo"])
+        self.assertEqual(Retiro.objects.count(), 1)
+
+    def test_anulacion_sin_conexion_cuenta_la_hora_del_celular(self):
+        import uuid
+
+        id_ = uuid.uuid4()
+        self.subir([self.alta_fichaje(id_, 8, 0)])
+        # Anuló a los 5 minutos, pero el celular recién lo envía una hora después.
+        anulo = self.t0 + timedelta(minutes=5)
+        ahora = self.t0 + timedelta(hours=1)
+        r = self.subir([self.op("FICHAJE_ANULAR", {"id": str(id_)}, anulo)], ahora=ahora)
+        self.assertEqual(r["resultados"][0]["estado"], "ACEPTADA")
+        self.assertTrue(Fichaje.objects.get(pk=id_).anulado)
+
+    def test_anulacion_fuera_del_plazo_se_rechaza(self):
+        import uuid
+
+        id_ = uuid.uuid4()
+        self.subir([self.alta_fichaje(id_, 8, 0)])
+        r = self.subir([self.op("FICHAJE_ANULAR", {"id": str(id_)}, self.t0 + timedelta(minutes=11))],
+                       ahora=self.t0 + timedelta(minutes=11))
+        self.assertEqual(r["resultados"][0]["estado"], "RECHAZADA")
+        self.assertIn("Pasó el plazo", r["resultados"][0]["motivo"])
+
+    def test_solo_se_anula_el_ultimo_fichaje_del_dia(self):
+        e = servicios.registrar_fichaje(self.ana, fecha=DIA1, hora=time(8, 0), tipo="ENTRADA", registrado_en=self.t0)
+        s = servicios.registrar_fichaje(self.ana, fecha=DIA1, hora=time(8, 3), tipo="SALIDA", motivo="x",
+                                        registrado_en=self.t0)
+        with self.assertRaisesMessage(ValidationError, "Solo se puede anular el último fichaje del día."):
+            servicios.anular_fichaje_empleado(e, self.ana, ahora=self.t0)
+        servicios.anular_fichaje_empleado(s, self.ana, ahora=self.t0)  # el último sí
+        servicios.anular_fichaje_empleado(e, self.ana, ahora=self.t0)  # y ahora la entrada pasó a ser el último
+
+    def test_reloj_desajustado_corrige_hora_y_avisa(self):
+        import uuid
+
+        id_ = uuid.uuid4()
+        # El celular atrasa 20 minutos: para él son las 07:45 cuando en el servidor son las 08:05.
+        ahora = datetime.combine(DIA1, time(8, 5, 10), tzinfo=TZ)
+        celular = ahora - timedelta(minutes=20)
+        r = self.subir([self.alta_fichaje(id_, 7, 45, motivo="", momento=celular)], enviado_en=celular, ahora=ahora)
+        self.assertEqual(r["desfase_reloj_segundos"], 1200)
+        f = Fichaje.objects.get(pk=id_)
+        self.assertEqual((f.hora, f.desfase_reloj_segundos, f.fuera_de_tolerancia), (time(8, 5), 1200, False))
+        aviso = Notificacion.objects.get(tipo="RELOJ_DESAJUSTADO")
+        self.assertTrue(aviso.destacada)
+        self.assertIn("20 min atrasado", aviso.mensaje)
+        # Un segundo envío en la misma hora no repite el aviso.
+        self.subir([self.alta_fichaje(uuid.uuid4(), 11, 40, "SALIDA", momento=celular + timedelta(hours=4))],
+                   enviado_en=celular + timedelta(hours=3, minutes=56), ahora=ahora + timedelta(minutes=10))
+        self.assertEqual(Notificacion.objects.filter(tipo="RELOJ_DESAJUSTADO").count(), 1)
+
+    def test_desfase_chico_no_toca_la_hora(self):
+        import uuid
+
+        id_ = uuid.uuid4()
+        ahora = datetime.combine(DIA1, time(8, 0, 50), tzinfo=TZ)
+        self.subir([self.alta_fichaje(id_, 8, 0)], enviado_en=ahora - timedelta(seconds=40), ahora=ahora)
+        f = Fichaje.objects.get(pk=id_)
+        self.assertEqual((f.hora, f.desfase_reloj_segundos), (time(8, 0), 40))
+        self.assertFalse(Notificacion.objects.filter(tipo="RELOJ_DESAJUSTADO").exists())
+
+    def test_fuera_de_horario_sin_motivo_se_acepta_y_se_destaca(self):
+        import uuid
+
+        # El celular no lo vio fuera de horario (por ejemplo, el encargado cambió el horario mientras estaba sin conexión).
+        id_ = uuid.uuid4()
+        r = self.subir([self.alta_fichaje(id_, 8, 40)])
+        self.assertEqual(r["resultados"][0]["estado"], "ACEPTADA")
+        n = Notificacion.objects.get(tipo="ENTRADA")
+        self.assertTrue(n.destacada)
+        self.assertIn("sin motivo", n.mensaje)
+
+    def test_dia_liquidado_se_acepta_y_queda_diferencia(self):
+        import uuid
+
+        fichar(self.ana, DIA1, "ENTRADA", 8, 0)
+        fichar(self.ana, DIA1, "SALIDA", 12, 0)
+        liq = liquidaciones.liquidar(self.ana, monto_pagado=Decimal("8000"), hasta=DIA1, registrado_por=self.encargado)
+        self.assertEqual(liquidaciones.diferencia(liq), Decimal("0.00"))
+        r = self.subir([self.op("RETIRO_ALTA", {"id": str(uuid.uuid4()), "fecha": str(DIA1), "hora": "10:00",
+                                                "producto": str(self.cafe.pk), "cantidad": 1}, self.t0)])
+        self.assertEqual(r["resultados"][0]["estado"], "ACEPTADA")
+        self.assertEqual(liquidaciones.diferencia(liq), Decimal("-800.00"))
+
+    def test_no_se_tocan_datos_de_otro_empleado(self):
+        import uuid
+
+        ajeno = servicios.registrar_fichaje(self.luis, fecha=DIA1, hora=time(9, 0), tipo="ENTRADA", motivo="x",
+                                            registrado_en=self.t0)
+        r = self.subir([self.op("FICHAJE_ANULAR", {"id": str(ajeno.pk)}, self.t0),
+                        self.alta_fichaje(ajeno.pk, 8, 0)])
+        self.assertEqual([x["estado"] for x in r["resultados"]], ["RECHAZADA", "RECHAZADA"])
+        self.assertFalse(Fichaje.objects.get(pk=ajeno.pk).anulado)
+
+    def test_modificar_retiro_offline(self):
+        import uuid
+
+        id_ = uuid.uuid4()
+        alta = self.op("RETIRO_ALTA", {"id": str(id_), "fecha": str(DIA1), "hora": "10:00", "producto": str(self.cafe.pk),
+                                       "cantidad": 1}, self.t0)
+        mod = self.op("RETIRO_MODIFICAR", {"id": str(id_), "producto": str(self.sandwich.pk), "cantidad": 2},
+                      self.t0 + timedelta(minutes=3))
+        r = self.subir([alta, mod], ahora=self.t0 + timedelta(minutes=30))
+        self.assertEqual([x["estado"] for x in r["resultados"]], ["ACEPTADA", "ACEPTADA"])
+        ret = Retiro.objects.get(pk=id_)
+        self.assertEqual((ret.producto, ret.cantidad, ret.precio_costo), (self.sandwich, 2, Decimal("1600")))
+
+    def test_api_subir_y_bajar(self):
+        import uuid
+
+        c = APIClient()
+        token = c.post("/api/auth/login/", {"username": "ana", "password": "x" * 8}, format="json").json()["access"]
+        c.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertEqual(APIClient().post("/api/sync/subir/", {}, format="json").status_code, 401)
+        self.assertEqual(c.post("/api/sync/subir/", {"operaciones": []}, format="json").status_code, 400)
+
+        ahora = timezone.now()
+        id_ = uuid.uuid4()
+        cuerpo = {"enviado_en": ahora.isoformat(), "operaciones": [{
+            "id_operacion": str(uuid.uuid4()), "tipo": "RETIRO_ALTA", "momento": ahora.isoformat(),
+            "datos": {"id": str(id_), "fecha": str(timezone.localdate()), "hora": "10:00",
+                      "producto": str(self.cafe.pk), "cantidad": 1}}]}
+        r = c.post("/api/sync/subir/", cuerpo, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["resultados"][0]["estado"], "ACEPTADA")
+
+        todo = c.get("/api/sync/bajar/").json()
+        self.assertTrue(todo["completo"])
+        self.assertEqual([x["id"] for x in todo["retiros"]], [str(id_)])
+        self.assertEqual(todo["retiros"][0]["producto_nombre"], "Café")
+        self.assertEqual(len(todo["parametros"]), 4)
+        self.assertEqual({p["nombre"] for p in todo["productos"]}, {"Café", "Sándwich"})
+
+        # Una corrección del encargado aparece en la bajada siguiente; lo que no cambió, no.
+        marca = todo["marca"]
+        nada = c.get("/api/sync/bajar/", {"desde": marca}).json()
+        self.assertFalse(nada["completo"])
+        Retiro.objects.filter(pk=id_).update(cantidad=2, corregido=True, actualizado=timezone.now() + timedelta(minutes=5))
+        cambios = c.get("/api/sync/bajar/", {"desde": marca}).json()
+        self.assertEqual([(x["id"], x["cantidad"], x["corregido"]) for x in cambios["retiros"]], [(str(id_), 2, True)])
+        self.assertEqual(c.get("/api/sync/bajar/", {"desde": "no-es-fecha"}).status_code, 400)
+
+    def test_bajar_solo_lo_propio(self):
+        from . import sincronizacion
+
+        fichar(self.ana, DIA1, "ENTRADA", 8, 0)
+        fichar(self.luis, DIA1, "ENTRADA", 9, 0)
+        d = sincronizacion.bajar(self.ana)
+        self.assertEqual([f.empleado for f in d["fichajes"]], [self.ana])
+
+
+class AdminSincronizacionTests(Base):
+    """Fase 4a vista desde el backoffice: lo que llega sincronizado se ve, se filtra y se corrige en el admin."""
+
+    def setUp(self):
+        super().setUp()
+        from django.test import Client
+
+        self.c = Client()
+        self.c.force_login(self.encargado)
+        HorarioAsignado.objects.create(empleado=self.ana, fecha=DIA1, hora_inicio=time(8, 0), hora_fin=time(12, 0))
+        self.t0 = datetime.combine(DIA1, time(8, 0, 30), tzinfo=TZ)
+
+    def url(self, modelo, accion="changelist", *args):
+        from django.urls import reverse
+
+        return reverse(f"admin:agenda_{modelo}_{accion}", args=args)
+
+    def subir(self, ops, enviado_en=None, ahora=None):
+        from . import sincronizacion
+
+        ahora = ahora or self.t0
+        return sincronizacion.subir(self.ana, enviado_en=enviado_en or ahora, operaciones=ops, ahora=ahora)
+
+    def op(self, tipo, datos, momento=None):
+        import uuid
+
+        return {"id_operacion": uuid.uuid4(), "tipo": tipo, "momento": momento or self.t0, "datos": datos}
+
+    def test_operaciones_sincronizadas_se_ven_y_filtran(self):
+        import uuid
+
+        self.subir([
+            self.op("FICHAJE_ALTA", {"id": str(uuid.uuid4()), "fecha": str(DIA1), "hora": "08:00", "tipo": "ENTRADA"}),
+            self.op("RETIRO_ALTA", {"id": str(uuid.uuid4()), "fecha": str(DIA1), "hora": "10:00",
+                                    "producto": str(self.cafe.pk), "cantidad": 3}),
+        ])
+        r = self.c.get(self.url("operacionsync"))
+        self.assertContains(r, "Supera el máximo diario de Café")
+        r = self.c.get(self.url("operacionsync"), {"estado__exact": "RECHAZADA"})
+        self.assertContains(r, "1 operación sincronizada")
+        rechazada = OperacionSync.objects.get(estado="RECHAZADA")
+        self.assertEqual(self.c.get(self.url("operacionsync", "change", rechazada.pk)).status_code, 200)
+        self.assertEqual(self.c.get(self.url("operacionsync", "add")).status_code, 403)  # solo lectura
+
+    def test_aviso_de_reloj_en_notificaciones(self):
+        import uuid
+
+        ahora = datetime.combine(DIA1, time(8, 5), tzinfo=TZ)
+        celular = ahora - timedelta(minutes=20)
+        self.subir([self.op("FICHAJE_ALTA", {"id": str(uuid.uuid4()), "fecha": str(DIA1), "hora": "07:45",
+                                             "tipo": "ENTRADA"}, celular)], enviado_en=celular, ahora=ahora)
+        r = self.c.get(self.url("notificacion"), {"tipo__exact": "RELOJ_DESAJUSTADO"})
+        self.assertContains(r, "20 min atrasado")
+        aviso = Notificacion.objects.get(tipo="RELOJ_DESAJUSTADO")  # sin fichaje relacionado
+        self.assertIsNone(aviso.referencia_id)
+        self.assertEqual(self.c.get(self.url("notificacion", "change", aviso.pk)).status_code, 200)
+
+    def test_el_encargado_corrige_un_fichaje_sincronizado(self):
+        import re
+        import uuid
+
+        id_ = uuid.uuid4()
+        self.subir([self.op("FICHAJE_ALTA", {"id": str(id_), "fecha": str(DIA1), "hora": "08:00", "tipo": "ENTRADA"})],
+                   enviado_en=self.t0 - timedelta(seconds=40))
+        url = self.url("fichaje", "change", id_)
+        pagina = self.c.get(url).content.decode()
+        self.assertIn("Desfase reloj segundos", pagina)
+        gestion = dict(re.findall(r'name="([\w-]+-(?:TOTAL|INITIAL|MIN_NUM|MAX_NUM)_FORMS)"[^>]*value="(\d+)"', pagina))
+        r = self.c.post(url, {**gestion, "empleado": self.ana.pk, "fecha": str(DIA1), "hora": "08:02", "tipo": "ENTRADA",
+                              "motivo": "", "motivo_correccion": "Llegó a las 08:02"})
+        self.assertEqual(r.status_code, 302)
+        f = Fichaje.objects.get(pk=id_)
+        self.assertEqual((f.hora, f.corregido, f.origen, f.desfase_reloj_segundos), (time(8, 2), True, "EMPLEADO", 40))
+        self.assertEqual(AuditoriaFichaje.objects.get(fichaje=f).accion, "MODIFICAR")
+
+    def test_parametro_de_desfase_editable(self):
+        p, _ = Parametro.objects.get_or_create(clave="desfase_reloj_minutos", defaults={"valor": Decimal("5")})
+        r = self.c.post(self.url("parametro", "change", p.pk), {"clave": p.clave, "valor": "10"})
+        self.assertEqual(r.status_code, 302)
+        p.refresh_from_db()
+        self.assertEqual(p.valor, Decimal("10"))

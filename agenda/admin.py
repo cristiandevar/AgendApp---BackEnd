@@ -9,6 +9,7 @@ from django.utils.safestring import mark_safe
 
 from . import liquidaciones, reglas
 from .models import (
+    OperacionSync,
     AuditoriaFichaje,
     AuditoriaRetiro,
     Notificacion,
@@ -202,7 +203,8 @@ class FichajeAdmin(SoloEmpleadosMixin, admin.ModelAdmin):
     list_display = ("empleado", "fecha", "hora", "tipo", "fuera_de_tolerancia", "anulado", "origen", "corregido")
     list_filter = ("empleado", "tipo", "anulado", "corregido", "fuera_de_tolerancia")
     date_hierarchy = "fecha"
-    readonly_fields = ("fuera_de_tolerancia", "origen", "corregido", "registrado_en", "recibido_en", "anulado_en")
+    readonly_fields = ("fuera_de_tolerancia", "origen", "corregido", "registrado_en", "recibido_en",
+                       "desfase_reloj_segundos", "anulado_en")
     inlines = [AuditoriaInline]
 
     def has_delete_permission(self, request, obj=None):
@@ -287,7 +289,8 @@ class RetiroAdmin(SoloEmpleadosMixin, admin.ModelAdmin):
     list_display = ("empleado", "fecha", "hora", "producto", "cantidad", "precio_costo", "subtotal", "anulado", "origen", "corregido")
     list_filter = ("empleado", "anulado", "corregido")
     date_hierarchy = "fecha"
-    readonly_fields = ("precio_costo", "origen", "corregido", "registrado_en", "recibido_en", "anulado_en")
+    readonly_fields = ("precio_costo", "origen", "corregido", "registrado_en", "recibido_en",
+                       "desfase_reloj_segundos", "anulado_en")
     inlines = [AuditoriaRetiroInline]
 
     def has_delete_permission(self, request, obj=None):
@@ -520,3 +523,12 @@ class NotificacionAdmin(admin.ModelAdmin):
 
     def get_queryset(self, request):
         return super().get_queryset(request).filter(destinatario=request.user)
+
+
+@admin.register(OperacionSync)
+class OperacionSyncAdmin(SoloLecturaAdmin):
+    """Lo que subió cada celular al sincronizar y qué pasó con cada operación (solo lectura)."""
+
+    list_display = ("recibida_en", "empleado", "tipo", "estado", "motivo", "momento_corregido", "desfase_reloj_segundos")
+    list_filter = ("estado", "tipo", "empleado")
+    date_hierarchy = "recibida_en"

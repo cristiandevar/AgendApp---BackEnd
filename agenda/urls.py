@@ -20,5 +20,7 @@ urlpatterns = [
     path("auth/refresh/", TokenRefreshView.as_view(), name="refresh"),
     path("auth/yo/", views.YoView.as_view(), name="yo"),
     path("resumen-dia/", views.ResumenDiaView.as_view(), name="resumen-dia"),
+    path("sync/subir/", views.SyncSubirView.as_view(), name="sync-subir"),
+    path("sync/bajar/", views.SyncBajarView.as_view(), name="sync-bajar"),
     path("", include(router.urls)),
 ]

@@ -3,9 +3,9 @@ Operaciones del empleado sobre su agenda: fichar, anular fichajes y registrar,
 modificar o anular retiros. Cada operación valida las reglas, deja rastro en la
 auditoría cuando corresponde y genera la notificación para el encargado.
 
-Las va a usar la sincronización (Fase 4). El parámetro `ahora` es el momento en
-que el empleado hizo la acción en su celular, que puede ser anterior al momento
-en que llega al servidor si estaba sin conexión.
+Las usa la sincronización (`sincronizacion.py`). El parámetro `ahora` es el momento
+en que el empleado hizo la acción en su celular (corregido por el desfase del reloj),
+que puede ser anterior al momento en que llega al servidor si estaba sin conexión.
 """
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -55,15 +55,23 @@ def _controlar_plazo(registro, ahora, que):
 # ---------- Fichajes ----------
 
 @transaction.atomic
-def registrar_fichaje(empleado, *, fecha, hora, tipo, motivo="", registrado_en=None, id=None):
+def registrar_fichaje(empleado, *, fecha, hora, tipo, motivo="", registrado_en=None, id=None,
+                      desde_sincronizacion=False, desfase_reloj_segundos=None):
+    """
+    `desde_sincronizacion`: el fichaje ya ocurrió en el celular. Si el servidor lo ve fuera
+    de tolerancia pero llegó sin motivo (por ejemplo, porque el encargado cambió el horario
+    mientras el celular estaba sin conexión), se acepta igual y el aviso lo destaca.
+    """
     activos = Fichaje.objects.filter(empleado=empleado, fecha=fecha, anulado=False)
     reglas.validar_secuencia([(f.hora, f.tipo) for f in activos] + [(hora, tipo)])
     fuera, referencia = reglas.evaluar_tolerancia(empleado, fecha, tipo, hora)
-    reglas.validar_motivo(fuera, motivo)
+    if not desde_sincronizacion:
+        reglas.validar_motivo(fuera, motivo)
 
     datos = dict(
         empleado=empleado, fecha=fecha, hora=hora, tipo=tipo, motivo=(motivo or "").strip(),
         fuera_de_tolerancia=fuera, registrado_en=registrado_en or timezone.now(),
+        desfase_reloj_segundos=desfase_reloj_segundos,
     )
     if id:
         datos["id"] = id
@@ -73,7 +81,7 @@ def registrar_fichaje(empleado, *, fecha, hora, tipo, motivo="", registrado_en=N
     mensaje = f"{empleado.nombre_completo} {accion} a las {hora:%H:%M} ({_fecha_txt(fecha)})"
     if fuera:
         esperado = f"esperado {referencia:%H:%M}" if referencia else "sin horario asignado"
-        mensaje += f". Fuera de horario ({esperado}): {fichaje.motivo}"
+        mensaje += f". Fuera de horario ({esperado}): {fichaje.motivo or 'sin motivo'}"
     _notificar(
         Notificacion.Tipo.ENTRADA if tipo == Fichaje.Tipo.ENTRADA else Notificacion.Tipo.SALIDA,
         empleado, fecha, fichaje.pk, mensaje, destacada=fuera,
@@ -86,6 +94,7 @@ def anular_fichaje_empleado(fichaje, usuario, ahora=None):
     ahora = ahora or timezone.now()
     _controlar_titular(fichaje, usuario)
     _controlar_plazo(fichaje, ahora, "fichaje")
+    reglas.validar_ultimo_fichaje_vigente(fichaje)
 
     anterior = reglas.datos_fichaje(fichaje)
     fichaje.anulado = True
@@ -110,7 +119,8 @@ def _texto_retiro(retiro):
 
 
 @transaction.atomic
-def registrar_retiro(empleado, *, fecha, producto, cantidad, hora=None, registrado_en=None, id=None):
+def registrar_retiro(empleado, *, fecha, producto, cantidad, hora=None, registrado_en=None, id=None,
+                     desfase_reloj_segundos=None):
     """`hora`: la del celular al registrar; si no viene, se toma de `registrado_en` (hora local)."""
     if not producto.activo:
         raise ValidationError({"producto": f"{producto.nombre} ya no está disponible."})
@@ -120,6 +130,7 @@ def registrar_retiro(empleado, *, fecha, producto, cantidad, hora=None, registra
     datos = dict(
         empleado=empleado, fecha=fecha, hora=hora, producto=producto, cantidad=cantidad,
         precio_costo=producto.precio_costo, registrado_en=registrado_en,
+        desfase_reloj_segundos=desfase_reloj_segundos,
     )
     if id:
         datos["id"] = id

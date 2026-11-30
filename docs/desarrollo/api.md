@@ -34,6 +34,7 @@ El token también lleva el `rol` como claim. Un superusuario siempre se informa 
 | Permiso | Regla | Dónde |
 |---|---|---|
 | `EsEncargado` | Solo el encargado | usuarios, notificaciones |
+| Cada usuario, lo propio | Sube y baja solo sus datos | `sync/subir/`, `sync/bajar/` |
 | `EncargadoEditaTodosLeen` | Cualquiera logueado lee; solo el encargado escribe | parámetros, feriados, productos, tarifas, horarios |
 | Solo encargado escribe + cada empleado ve lo suyo | El empleado ve únicamente sus datos; el encargado ve todo y filtra con `?empleado=<id>` | tarifas, horarios, liquidaciones, pagos, resumen del día |
 
@@ -120,10 +121,97 @@ GET /api/liquidaciones/previsualizar/?empleado=3
 }
 ```
 
-### Fichajes y retiros *(Fase 4)*
+### Sincronización
 
-Los endpoints para que el celular **suba** fichajes y retiros (alta, anulación y modificación dentro del
-plazo) llegan con la sincronización. La lógica ya está en `servicios.py` y probada en `ServiciosTests`.
+El celular del empleado registra sin conexión y sincroniza con dos endpoints. Primero **sube** lo que
+hizo y después **baja** lo que cambió en el servidor. La lógica está en `agenda/sincronizacion.py`.
+
+#### `POST sync/subir/`
+
+Recibe las operaciones **en el orden en que se hicieron** en el celular. Cada una lleva su
+`id_operacion` (UUID generado en el teléfono) y el `momento` en que el empleado la hizo, según el reloj
+del celular. `enviado_en` es la hora del celular al enviar: con eso el servidor mide el desfase del reloj.
+
+| `tipo` | `datos` |
+|---|---|
+| `FICHAJE_ALTA` | `{id, fecha, hora, tipo: ENTRADA\|SALIDA, motivo}` |
+| `FICHAJE_ANULAR` | `{id}` |
+| `RETIRO_ALTA` | `{id, fecha, hora, producto, cantidad}` |
+| `RETIRO_MODIFICAR` | `{id, producto, cantidad}` |
+| `RETIRO_ANULAR` | `{id}` |
+
+```json
+POST /api/sync/subir/
+{
+  "enviado_en": "2026-11-23T00:51:26.613-03:00",
+  "operaciones": [
+    {"id_operacion": "ec20b33c-…", "tipo": "FICHAJE_ALTA", "momento": "2026-11-23T00:49:06.613-03:00",
+     "datos": {"id": "2fdec8bb-…", "fecha": "2026-11-23", "hora": "08:05:00", "tipo": "ENTRADA", "motivo": ""}},
+    {"id_operacion": "a7df3607-…", "tipo": "RETIRO_ALTA", "momento": "2026-11-23T00:51:06.613-03:00",
+     "datos": {"id": "e1fc8b54-…", "fecha": "2026-11-23", "hora": "08:20:00", "producto": "ac3232f6-…", "cantidad": 3}}
+  ]
+}
+
+200
+{
+  "servidor_en": "2026-11-23T00:52:06.616964-03:00",
+  "desfase_reloj_segundos": 40,
+  "resultados": [
+    {"id_operacion": "ec20b33c-…", "estado": "ACEPTADA", "motivo": ""},
+    {"id_operacion": "a7df3607-…", "estado": "RECHAZADA",
+     "motivo": "Supera el máximo diario de Café (2). Ya retiró 0 hoy; puede retirar hasta 2 más."}
+  ]
+}
+```
+
+- **Idempotente.** Si se reenvía una operación ya procesada (por ejemplo, porque se cortó la conexión
+  antes de recibir la respuesta), se devuelve el mismo resultado y no se aplica de nuevo. Un alta con un
+  `id` que ya existe tampoco duplica.
+- **Cada operación se resuelve sola.** Una rechazada no frena a las siguientes. La respuesta es 200
+  aunque haya rechazos; solo es 400 si el cuerpo está mal formado (falta `enviado_en`, un `tipo`
+  desconocido, más de 500 operaciones).
+- **Desfase del reloj** = hora del servidor − `enviado_en` (positivo = el celular atrasa). El `momento`
+  de cada operación se corrige con ese desfase. Así, el plazo de 10 minutos se cuenta con la hora en que
+  el empleado actuó, aunque la operación llegue horas después.
+- Si el desfase supera el parámetro `desfase_reloj_minutos` (5): también se corrigen la fecha y la hora
+  de la hoja (al minuto) y el encargado recibe un aviso destacado, como mucho uno por hora por empleado.
+- Las operaciones pasan por `servicios.py`, con las mismas reglas, auditoría y avisos que en línea.
+  Diferencias propias de la sincronización:
+  - Un fichaje que el servidor ve fuera de tolerancia pero llegó **sin motivo** se acepta igual, y el
+    aviso lo destaca como "sin motivo".
+  - Lo que llega para un **día liquidado** se acepta y aparece como diferencia en la liquidación.
+- Todo queda registrado en `OperacionSync`; el encargado lo ve en el admin como *Operaciones sincronizadas*.
+
+#### `GET sync/bajar/[?desde=<marca>]`
+
+Devuelve lo que necesita la libreta. Hay que guardar la `marca` de la respuesta y mandarla como `desde`
+la próxima vez (sin `desde`, baja todo y `completo` es `true`).
+
+| Clave | Contenido |
+|---|---|
+| `productos`, `parametros`, `feriados`, `tarifas`, `horarios` | Catálogo **completo** cada vez (se reemplaza en el celular; así se reflejan las bajas). Feriados desde el alta hasta un año adelante; horarios de la semana pasada a 60 días adelante |
+| `fichajes`, `retiros` | Los **propios** que cambiaron desde `desde`, incluidas las correcciones del encargado (`corregido`, `origen`) |
+| `pagos`, `liquidaciones` | Los propios que cambiaron desde `desde` |
+
+```json
+GET /api/sync/bajar/
+{
+  "marca": "2026-11-23T00:52:18.217025-03:00",
+  "completo": true,
+  "productos": [{"id": "312b2ae4-…", "nombre": "Agua mineral 500 ml", "precio_costo": 600.0, "max_diario": 2,
+                 "codigo_barra": "AGENDAPP-0001", "activo": true, "actualizado": "…"}, …],
+  "parametros": […], "feriados": […], "tarifas": […], "horarios": […],
+  "fichajes": [{"id": "2fdec8bb-…", "fecha": "2026-11-23", "hora": "08:05:00", "tipo": "ENTRADA", "motivo": "",
+                "fuera_de_tolerancia": false, "anulado": false, "anulado_en": null, "origen": "EMPLEADO",
+                "corregido": false, "registrado_en": "2026-11-23T00:49:46.613000-03:00", "actualizado": "…"}],
+  "retiros": [], "pagos": [], "liquidaciones": []
+}
+```
+
+Los movimientos se filtran por `actualizado` con **2 minutos de solape** antes de la marca: alguno
+puede repetirse, pero ninguno se pierde por una carrera entre guardar y consultar. El celular los aplica
+por `id`, así que repetirlos no tiene efecto. Los catálogos usan los mismos campos que sus endpoints
+propios.
 
 ## Errores
 

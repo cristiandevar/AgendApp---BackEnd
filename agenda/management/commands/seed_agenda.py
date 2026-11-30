@@ -93,7 +93,7 @@ class Command(BaseCommand):
 
         for clave, valor in Parametro.DEFAULTS.items():
             Parametro.objects.get_or_create(clave=clave, defaults={"valor": valor})
-        self.stdout.write("Parámetros: tolerancia 15 min, anulación 10 min, feriado x2")
+        self.stdout.write("Parámetros: tolerancia 15 min, anulación 10 min, feriado x2, desfase de reloj 5 min")
 
         for anio in (hoy.year, hoy.year + 1):
             for (mes, dia), descripcion in FERIADOS_FIJOS:

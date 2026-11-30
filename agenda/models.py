@@ -68,11 +68,13 @@ class Parametro(models.Model):
         TOLERANCIA_MINUTOS = "tolerancia_minutos", "Tolerancia de entrada/salida (minutos)"
         ANULACION_FICHAJE_MINUTOS = "anulacion_fichaje_minutos", "Plazo del empleado para anular fichajes y modificar/anular retiros (minutos)"
         MULTIPLICADOR_FERIADO = "multiplicador_feriado", "Multiplicador por defecto para feriados nuevos"
+        DESFASE_RELOJ_MINUTOS = "desfase_reloj_minutos", "Desfase del reloj del celular que genera aviso y corrige la hora (minutos)"
 
     DEFAULTS = {
         Clave.TOLERANCIA_MINUTOS: Decimal("15"),
         Clave.ANULACION_FICHAJE_MINUTOS: Decimal("10"),
         Clave.MULTIPLICADOR_FERIADO: Decimal("2"),
+        Clave.DESFASE_RELOJ_MINUTOS: Decimal("5"),
     }
 
     clave = models.CharField(max_length=40, choices=Clave.choices, unique=True)
@@ -313,6 +315,10 @@ class Fichaje(models.Model):
     corregido = models.BooleanField(default=False, help_text="Fue creado o modificado por el encargado.")
     registrado_en = models.DateTimeField(help_text="Momento en que se registró en el dispositivo.")
     recibido_en = models.DateTimeField(auto_now_add=True, help_text="Momento en que llegó al servidor.")
+    desfase_reloj_segundos = models.IntegerField(
+        null=True, blank=True,
+        help_text="Al sincronizar: hora del servidor menos hora del celular (positivo = el celular atrasa).",
+    )
     actualizado = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -374,6 +380,10 @@ class Retiro(models.Model):
     corregido = models.BooleanField(default=False, help_text="Fue creado o modificado por el encargado.")
     registrado_en = models.DateTimeField(help_text="Momento en que se registró en el dispositivo.")
     recibido_en = models.DateTimeField(auto_now_add=True)
+    desfase_reloj_segundos = models.IntegerField(
+        null=True, blank=True,
+        help_text="Al sincronizar: hora del servidor menos hora del celular (positivo = el celular atrasa).",
+    )
     actualizado = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -438,6 +448,7 @@ class Liquidacion(models.Model):
     anulada_por = models.ForeignKey(Usuario, on_delete=models.PROTECT, related_name="+", null=True, blank=True)
     anulada_en = models.DateTimeField(null=True, blank=True)
     motivo_anulacion = models.TextField(blank=True)
+    actualizado = models.DateTimeField(auto_now=True)
 
     class Meta:
         verbose_name = "liquidación"
@@ -506,13 +517,14 @@ class Notificacion(models.Model):
         FICHAJE_ANULADO = "FICHAJE_ANULADO", "Fichaje anulado"
         RETIRO_MODIFICADO = "RETIRO_MODIFICADO", "Retiro modificado"
         RETIRO_ANULADO = "RETIRO_ANULADO", "Retiro anulado"
+        RELOJ_DESAJUSTADO = "RELOJ_DESAJUSTADO", "Reloj del celular desajustado"
 
     destinatario = models.ForeignKey(Usuario, on_delete=models.CASCADE, related_name="notificaciones")
     empleado = models.ForeignKey(Usuario, on_delete=models.CASCADE, related_name="+")
     tipo = models.CharField(max_length=20, choices=Tipo.choices)
     mensaje = models.CharField(max_length=300)
     fecha = models.DateField(help_text="Día de la agenda al que corresponde el evento.")
-    referencia_id = models.UUIDField(help_text="Id del fichaje o retiro relacionado.")
+    referencia_id = models.UUIDField(null=True, blank=True, help_text="Id del fichaje o retiro relacionado.")
     destacada = models.BooleanField(default=False, help_text="Fuera de horario: requiere atención.")
     leida = models.BooleanField(default=False)
     creada_en = models.DateTimeField(auto_now_add=True)
@@ -525,3 +537,44 @@ class Notificacion(models.Model):
 
     def __str__(self):
         return self.mensaje
+
+
+class OperacionSync(models.Model):
+    """
+    Cada operación que sube el celular al sincronizar (alta, anulación o modificación de
+    un fichaje o retiro), con su resultado. El id lo genera el celular: si reenvía la
+    misma operación (por ejemplo, porque se cortó la conexión antes de recibir la
+    respuesta), se devuelve el resultado guardado y no se aplica dos veces.
+    """
+
+    class Tipo(models.TextChoices):
+        FICHAJE_ALTA = "FICHAJE_ALTA", "Alta de fichaje"
+        FICHAJE_ANULAR = "FICHAJE_ANULAR", "Anulación de fichaje"
+        RETIRO_ALTA = "RETIRO_ALTA", "Alta de retiro"
+        RETIRO_MODIFICAR = "RETIRO_MODIFICAR", "Modificación de retiro"
+        RETIRO_ANULAR = "RETIRO_ANULAR", "Anulación de retiro"
+
+    class Estado(models.TextChoices):
+        ACEPTADA = "ACEPTADA", "Aceptada"
+        RECHAZADA = "RECHAZADA", "Rechazada"
+
+    id = models.UUIDField(primary_key=True, editable=False, help_text="Id de la operación, generado en el celular.")
+    empleado = models.ForeignKey(Usuario, on_delete=models.PROTECT, related_name="operaciones_sync")
+    tipo = models.CharField(max_length=16, choices=Tipo.choices)
+    entidad_id = models.UUIDField(null=True, blank=True, help_text="Fichaje o retiro afectado.")
+    momento_celular = models.DateTimeField(help_text="Cuándo hizo la acción el empleado, según el reloj del celular.")
+    momento_corregido = models.DateTimeField(help_text="El mismo momento corregido con el desfase del reloj.")
+    desfase_reloj_segundos = models.IntegerField(help_text="Hora del servidor menos hora del celular al sincronizar.")
+    datos = models.JSONField(default=dict, blank=True)
+    estado = models.CharField(max_length=9, choices=Estado.choices)
+    motivo = models.TextField(blank=True, help_text="Por qué se rechazó.")
+    recibida_en = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "operación sincronizada"
+        verbose_name_plural = "operaciones sincronizadas"
+        ordering = ["-recibida_en"]
+        indexes = [models.Index(fields=["empleado", "recibida_en"])]
+
+    def __str__(self):
+        return f"{self.get_tipo_display()} de {self.empleado} - {self.get_estado_display()}"
